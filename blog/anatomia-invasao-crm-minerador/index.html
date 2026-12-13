@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anatomia de uma invasão: três meses de acesso a um CRM, e um minerador no fim · Bruno Carvalho Teixeira</title>
+<meta name="description" content="Relato técnico de um incidente real: como um cookie desserializado sem cuidado levou a webshells e a um minerador de Monero num CRM em PHP, como foi a contenção e o que mudou depois.">
+<meta name="author" content="Bruno Carvalho Teixeira">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Anatomia de uma invasão: três meses de acesso a um CRM, e um minerador no fim">
+<meta property="og:description" content="Um cookie desserializado sem cuidado, webshells na pasta de uploads e um minerador de Monero. Como foi a contenção e o que mudou depois.">
+<meta property="og:image" content="https://brunofullstack.github.io/share.jpg">
+<meta property="og:url" content="https://brunofullstack.github.io/blog/anatomia-invasao-crm-minerador/">
+<meta property="article:published_time" content="2026-12-13">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#09090b">
+<link rel="canonical" href="https://brunofullstack.github.io/blog/anatomia-invasao-crm-minerador/">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BlogPosting","headline":"Anatomia de uma invasão: três meses de acesso a um CRM, e um minerador no fim","datePublished":"2026-12-13","inLanguage":"pt-BR","author":{"@type":"Person","name":"Bruno Carvalho Teixeira","url":"https://brunofullstack.github.io/"},"mainEntityOfPage":"https://brunofullstack.github.io/blog/anatomia-invasao-crm-minerador/"}
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Pular para o conteúdo</a>
+<header class="top">
+  <div class="wrap">
+    <a class="logo" href="/"><b>bruno</b><span>.carvalho</span></a>
+    <nav aria-label="Main">
+      <a href="/#experience">Experience</a>
+      <a href="/#work">Products</a>
+      <a href="/#stack">Stack</a>
+      <a href="/blog/">Writing</a>
+    </nav>
+    <a class="btn btn--sm" href="mailto:brunofullstack@gmail.com">Get in touch</a>
+  </div>
+</header>
+
+<main id="main" class="article"><article class="wrap">
+  <a class="back" href="/blog/">← all posts</a>
+  <h1>Anatomia de uma invasão: três meses de acesso a um CRM, e um minerador no fim</h1>
+  <p class="meta"><time datetime="2026-12-13">13 de dezembro de 2026</time> · 7 min de leitura · segurança, PHP, Docker, resposta a incidentes</p>
+  <div class="prose">
+    <p>A tarefa era pequena: ligar o formulário de contato de um site ao CRM da empresa, para que cada pedido virasse um lead. Antes de mexer, entrei no servidor para entender como o CRM estava instalado. Na lista de processos havia um <code>xmrig</code>, um minerador de Monero, consumindo cerca de 59% de um núcleo.</p>
+    <p>A integração parou ali. Ligar o formulário naquele momento seria entregar os dados de novos contatos a um sistema com um invasor dentro. Este é o relato do que encontrei, do que foi feito e do que eu faria diferente desde o começo.</p>
+    <p><em>O sistema é um CRM comercial de terceiros, escrito em PHP e hospedado em servidor próprio. Omiti nomes, endereços e detalhes que identifiquem a empresa.</em></p>
+
+    <h2>Resumo</h2>
+    <ul>
+      <li><strong>Entrada provável:</strong> desserialização insegura do cookie de login automático.</li>
+      <li><strong>Permanência:</strong> cerca de três meses, por meio de 10 arquivos PHP plantados na pasta de uploads.</li>
+      <li><strong>Uso visível:</strong> mineração de criptomoeda, iniciada só na última semana.</li>
+      <li><strong>Impacto:</strong> execução de comandos dentro do contêiner do CRM e leitura da senha do banco. Não encontrei prova de cópia dos dados, mas também não há como descartá-la.</li>
+      <li><strong>Contenção:</strong> minerador encerrado, arquivos em quarentena, falha corrigida e CRM de volta após poucos segundos de pausa.</li>
+    </ul>
+
+    <h2>Linha do tempo</h2>
+    <ul>
+      <li><strong>Meados de setembro:</strong> primeiros comandos executados pelos arquivos plantados, segundo os logs.</li>
+      <li><strong>8 de dezembro:</strong> o minerador começa a rodar.</li>
+      <li><strong>9 de dezembro:</strong> cinco tentativas de login como root no banco de outro sistema da mesma máquina, vindas do contêiner do CRM. Todas recusadas.</li>
+      <li><strong>12 de dezembro:</strong> último acesso do invasor registrado.</li>
+      <li><strong>13 de dezembro:</strong> descoberta, cópia das evidências, contenção e correção.</li>
+    </ul>
+    <p>O minerador, a parte barulhenta, só apareceu no fim. Durante quase três meses o acesso existiu sem nenhum sintoma que alguém tivesse notado.</p>
+
+    <h2>Como o invasor entrou</h2>
+    <p>O código de autenticação lia o cookie de login automático com <code>unserialize()</code>. Em PHP, essa função pode recriar objetos de classes da aplicação. Quando o conteúdo vem do usuário, um atacante monta uma cadeia de objetos cujos métodos automáticos, como <code>__destruct</code>, acabam gravando um arquivo ou executando código. É a injeção de objetos.</p>
+    <p>Nos logs, acessos à página de login apareciam logo antes de cada arquivo novo. Isso aponta para o cookie, mas é um indício, não uma prova: não reproduzi o ataque. Por isso trato essa como a entrada <em>provável</em>, e as outras defesas não dependem de eu estar certo.</p>
+    <p>A correção direta cabe em uma linha:</p>
+<pre><code>// antes: aceita objetos de qualquer classe
+$data = unserialize($cookie);
+
+// depois: só tipos simples e arrays
+$data = unserialize($cookie, ['allowed_classes' => false]);</code></pre>
+    <p>Em código novo, prefira JSON com assinatura ou, melhor ainda, um token aleatório consultado no banco.</p>
+
+    <h2>O que facilitou a vida dele</h2>
+    <p>Uma falha abriu a porta. Estas decisões de configuração transformaram a falha em controle do sistema:</p>
+    <ul>
+      <li><strong>A pasta de uploads executava PHP.</strong> Bastava gravar um arquivo ali e abri-lo no navegador.</li>
+      <li><strong>O PHP podia rodar comandos do sistema.</strong> Foi assim que o minerador foi baixado e iniciado.</li>
+      <li><strong>O <code>docker-compose.yml</code> estava público</strong>, com as senhas do banco escritas nele.</li>
+      <li><strong>A porta do banco estava publicada em todas as interfaces</strong>, e não só dentro do servidor.</li>
+      <li><strong>O CRM dividia a rede interna com outros sistemas.</strong> Um contêiner comprometido enxergava os vizinhos.</li>
+      <li><strong>Ninguém era avisado de nada.</strong> Não havia alerta para arquivo novo nem para uso anormal de CPU.</li>
+    </ul>
+
+    <h2>A contenção, na ordem</h2>
+    <h3>1. Guardar antes de apagar</h3>
+    <p>Copiei banco, logs, configurações e arquivos do invasor para uma pasta restrita. Apagar primeiro dá alívio, mas destrói a única forma de saber o que aconteceu, e essa resposta pode ser necessária para uma avaliação jurídica.</p>
+    <h3>2. Procurar o segundo processo</h3>
+    <p>Além do minerador havia outro programa, rodando a partir da memória, sem arquivo em disco, e com nome de processo do kernel: <code>[kworker/0:2]</code>. Provavelmente servia de acesso remoto. Encerrar só o minerador, que era o visível, teria deixado esse para trás.</p>
+    <p>Um jeito simples de desconfiar: processos legítimos do kernel não têm executável associado. Se <code>/proc/PID/exe</code> de um “kworker” aponta para algum lugar, ele não é um kworker.</p>
+    <h3>3. Fechar a porta e só então voltar</h3>
+    <p>Corrigi o cookie, movi os arquivos para quarentena, bloqueei a execução nos uploads, troquei as credenciais do banco e encerrei todas as sessões. Com o CRM de volta, conferi se os registros continuavam no lugar e troquei também a chave interna da aplicação.</p>
+
+    <h2>As camadas que entraram depois</h2>
+    <p>O objetivo foi fazer com que a próxima falha, que vai existir, renda muito menos.</p>
+    <p><strong>Nada executa na pasta de uploads.</strong> No Apache, o <code>AllowOverride None</code> importa tanto quanto o bloqueio, porque sem ele o invasor pode enviar um <code>.htaccess</code> que desfaz a regra:</p>
+<pre><code>&lt;Directory "/var/www/html/uploads"&gt;
+    AllowOverride None
+    &lt;FilesMatch "(?i)\.(php[0-9]?|phtml|phar)$"&gt;
+        Require all denied
+    &lt;/FilesMatch&gt;
+&lt;/Directory&gt;</code></pre>
+    <p>Minha primeira versão punha o <code>AllowOverride</code> dentro de um <code>DirectoryMatch</code>, onde ele não tem efeito. Só descobri porque testei: plantei um <code>.htaccess</code> e um PHP inofensivo e tentei abri-los. <strong>Regra de segurança que não foi atacada por você é só uma intenção.</strong></p>
+    <ul>
+      <li><strong>PHP sem comandos do sistema:</strong> <code>exec</code>, <code>shell_exec</code>, <code>proc_open</code> e similares desativados. Não é uma barreira perfeita, mas quebra a maioria das webshells prontas.</li>
+      <li><strong>Código somente leitura:</strong> o usuário do servidor web não altera mais a aplicação nem a configuração dela.</li>
+      <li><strong>Segredos fora do repositório:</strong> em um <code>.env</code> com leitura restrita, fora do alcance da web.</li>
+      <li><strong>Rede separada:</strong> o CRM fica isolado, e um proxy é a única ponte com o resto.</li>
+      <li><strong>Menos portas:</strong> banco e painéis deixaram de responder para a internet.</li>
+      <li><strong>Bloqueio por tentativas no SSH:</strong> eram mais de 5.600 tentativas de senha em 24 horas, o ruído normal de qualquer IP público.</li>
+    </ul>
+
+    <h2>O erro que foi meu</h2>
+    <p>Durante a auditoria o servidor ficou sem memória e o CRM parou de responder. A causa principal era antiga: um coletor de métricas com vazamento, que já ocupava cerca de 5,5 GB em uma máquina com 3,4 GB de RAM. Mas as minhas verificações, rodando em cima disso, deram o empurrão final.</p>
+    <p>Ficaram duas lições. Auditoria também é carga: em máquina pequena, confira memória e swap antes de começar. E monitoramento sem limite de memória, que ninguém olha, é só mais um processo. Ele coletava métricas enquanto um minerador rodava ao lado, e nenhum alerta saiu dali.</p>
+
+    <h2>E os dados?</h2>
+    <p>É a pergunta mais importante e a que menos se responde com certeza. O invasor leu a senha do banco. Ter o acesso não prova que ele copiou os dados, e a falta de registro não prova que não copiou.</p>
+    <p>A postura prudente é tratar como expostos todos os dados e credenciais que a aplicação alcançava: banco, e-mail, meios de pagamento, chaves de API e senhas da equipe. Com dados pessoais envolvidos, entra a LGPD, e a necessidade de comunicar titulares e a ANPD deve ser avaliada com um advogado.</p>
+
+    <h2>Verifique o seu hoje</h2>
+    <p>Se você mantém um sistema PHP em servidor próprio, isto leva dez minutos:</p>
+<pre><code># PHP onde só deveria haver arquivos enviados
+find uploads/ temp/ -iname '*.ph*' -type f
+
+# processos que mais usam CPU
+ps aux --sort=-%cpu | head
+
+# programas rodando sem arquivo em disco
+ls -l /proc/*/exe 2&gt;/dev/null | grep -E 'memfd|deleted'
+
+# portas abertas para fora
+ss -tlnp | awk '$4 !~ /^(127\.|\[::1\])/'
+
+# desserialização no código
+grep -rn 'unserialize(' --include='*.php' .</code></pre>
+    <p>Um resultado não significa invasão: alguns sistemas guardam um <code>index.php</code> vazio nos uploads, e programas atualizados sem reiniciar aparecem como <code>deleted</code>. Significa que vale olhar. Depois, abra no navegador <code>/.git/HEAD</code>, <code>/.env</code> e <code>/docker-compose.yml</code> do seu domínio. Os três precisam responder 403 ou 404.</p>
+
+    <h2>O que continua valendo</h2>
+    <p>A correção fechou a entrada mais provável, e não posso garantir que era a única. Manter o software atualizado continua sendo a defesa principal, e depois de um comprometimento assim, reconstruir a máquina do zero é a opção mais segura sempre que for viável.</p>
+    <p>O formulário, afinal, foi integrado no mesmo dia, por um módulo pequeno que só sabe fazer uma coisa: criar um lead, com limite de envios e origem conferida.</p>
+
+    <hr>
+    <blockquote><p>A falha no cookie abriu a porta, mas foram as permissões de sobra que deixaram o invasor ficar três meses. Corrija a falha e, principalmente, reduza o que a próxima consegue alcançar.</p></blockquote>
+  </div>
+  <p style="margin-top:48px"><a class="back" href="/blog/">← all posts</a></p>
+</article></main>
+
+<footer class="foot">
+  <div class="wrap">
+    <span>© 2026 Bruno Carvalho Teixeira</span>
+    <nav aria-label="Footer"><a href="/#experience">experience</a><a href="/#work">products</a><a href="/blog/">writing</a><a href="https://github.com/brunofullstack">github</a></nav>
+  </div>
+</footer>
+</body>
+</html>
